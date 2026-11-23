@@ -15,8 +15,6 @@ static unsigned long lastWiFiRetry = 0;
 
 /**
  * @brief Translates PubSubClient integer state codes into human-readable strings.
- * @param state Integer state returned by PubSubClient::state()
- * @return Constant string descriptor of connection state
  */
 static const char *mqttStateToString(int state) {
   switch (state) {
@@ -35,8 +33,24 @@ static const char *mqttStateToString(int state) {
 }
 
 /**
+ * @brief Translates WiFi wl_status_t integer codes into descriptive strings.
+ */
+static const char *wifiStatusToString(wl_status_t status) {
+  switch (status) {
+    case WL_IDLE_STATUS:     return "IDLE_STATUS";
+    case WL_NO_SSID_AVAIL:   return "NO_SSID_AVAIL (Hotspot tidak ditemukan! Cek apakah band masih 5 GHz)";
+    case WL_SCAN_COMPLETED:  return "SCAN_COMPLETED";
+    case WL_CONNECTED:       return "CONNECTED";
+    case WL_CONNECT_FAILED:  return "CONNECT_FAILED (Password salah atau ditolak WPA3)";
+    case WL_CONNECTION_LOST: return "CONNECTION_LOST";
+    case WL_DISCONNECTED:    return "DISCONNECTED";
+    default:                 return "UNKNOWN";
+  }
+}
+
+/**
  * @brief Initiates non-blocking Wi-Fi station mode connection.
- * Does not spin in a blocking while loop, allowing the main loop to proceed.
+ * Disables modem sleep to maximize compatibility with mobile phone hotspots.
  */
 static void connectWiFi() {
   if (WiFi.status() == WL_CONNECTED) {
@@ -45,14 +59,12 @@ static void connectWiFi() {
   Serial.print("[WiFi] Connecting to SSID: ");
   Serial.println(WIFI_SSID);
   WiFi.mode(WIFI_STA);
+  WiFi.setSleep(false); // Disables modem sleep for stable phone hotspot connection
   WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
 }
 
 /**
  * @brief Handles inbound MQTT messages arriving on subscribed topics.
- * @param topic Inbound topic string
- * @param payload Raw byte array received from broker
- * @param length Byte length of payload
  */
 void mqttCallback(char *topic, byte *payload, unsigned int length) {
   Serial.print("[MQTT] Inbound message [");
@@ -63,15 +75,10 @@ void mqttCallback(char *topic, byte *payload, unsigned int length) {
     Serial.print((char)payload[i]);
   }
   Serial.println();
-
-  // Extension point for remote device commands (e.g., reset, calibration)
 }
 
 /**
  * @brief Attempts non-blocking connection to the configured MQTT broker.
- * Configures Last Will and Testament (LWT) on TOPIC_ONLINE to automatically
- * broadcast "offline" (retained) if connection drops ungracefully.
- * @return true if connection succeeded, false otherwise
  */
 static bool reconnectMQTT() {
   Serial.printf("[MQTT] Connecting to %s:%d (Client ID: %s)...\n",
@@ -79,7 +86,6 @@ static bool reconnectMQTT() {
 
   bool connected = false;
 
-  // Authenticate with credentials if provided, or connect anonymously
   if (strlen(MQTT_USER) > 0) {
     connected = mqtt.connect(MQTT_CLIENT_ID, MQTT_USER, MQTT_PASSWORD,
                              TOPIC_ONLINE, 1, true, "offline");
@@ -90,14 +96,11 @@ static bool reconnectMQTT() {
 
   if (connected) {
     Serial.println("[MQTT] Connected successfully.");
-    // Publish live availability status (retained)
     mqtt.publish(TOPIC_ONLINE, "online", true);
-    // Subscribe to inbound command hierarchy
     mqtt.subscribe(TOPIC_COMMAND);
     return true;
   }
 
-  // Diagnostic logging on failure
   int state = mqtt.state();
   Serial.printf("[MQTT] Connection failed, rc=%d (%s)\n",
                 state, mqttStateToString(state));
@@ -112,28 +115,24 @@ void setupCommunication() {
 
   mqtt.setServer(MQTT_SERVER, MQTT_PORT);
   mqtt.setCallback(mqttCallback);
-  mqtt.setBufferSize(512); // Buffer size for JSON payload transmission
+  mqtt.setBufferSize(512);
 }
 
 /**
  * @brief Network loop service routine.
- * Must be called continuously in loop(). Handles:
- * - Tracking Wi-Fi status changes and logging assigned IP.
- * - Non-blocking Wi-Fi reconnect attempts every 10 seconds.
- * - Non-blocking MQTT reconnect attempts every 5 seconds.
- * - Servicing PubSubClient internal packet loop (keepalives, incoming frames).
  */
 void communicationLoop() {
   static wl_status_t lastWifiStatus = WL_IDLE_STATUS;
   wl_status_t currentWifiStatus = WiFi.status();
 
-  // Log network state transitions
+  // Log network state transitions with readable status description
   if (currentWifiStatus != lastWifiStatus) {
     if (currentWifiStatus == WL_CONNECTED) {
       Serial.print("[WiFi] Connected! IP Address: ");
       Serial.println(WiFi.localIP());
     } else {
-      Serial.printf("[WiFi] Status changed: %d\n", currentWifiStatus);
+      Serial.printf("[WiFi] Status changed: %d (%s)\n",
+                    currentWifiStatus, wifiStatusToString(currentWifiStatus));
     }
     lastWifiStatus = currentWifiStatus;
   }
@@ -158,7 +157,6 @@ void communicationLoop() {
       reconnectMQTT();
     }
   } else {
-    // Process inbound packets and transmit keepalive PINGREQ frames
     mqtt.loop();
   }
 }
@@ -172,16 +170,12 @@ bool isMqttConnected() {
 
 /**
  * @brief Formats and publishes telemetry sensor payload to the MQTT broker.
- * @param distance Distance to water surface in cm
- * @param tds Dissolved solids reading in PPM
- * @param status Qualitative water health classification string
  */
 void publishTelemetry(float distance, float tds, const char *status) {
   if (!mqtt.connected()) {
     return;
   }
 
-  // Allocate fixed-size JSON document on stack (avoids heap fragmentation)
   JsonDocument doc;
   doc["distance_cm"] = serialized(String(distance, 1));
   doc["tds_ppm"] = serialized(String(tds, 1));
@@ -190,7 +184,6 @@ void publishTelemetry(float distance, float tds, const char *status) {
   char payload[256];
   size_t len = serializeJson(doc, payload, sizeof(payload));
 
-  // Publish un-retained (retained = false)
   bool ok = mqtt.publish(TOPIC_TELEMETRY, payload, false);
   if (!ok) {
     Serial.println("[MQTT] Failed to publish telemetry payload.");
