@@ -30,8 +30,12 @@
 // ============================================================================
 // Distance threshold in centimeters:
 // Distance from sensor at top of tank down to water surface.
-// Greater distance = lower water level. >= 15.0 cm indicates depleted reservoir.
-const float DISTANCE_EMPTY = 15.0;
+// Greater distance = lower water level.
+// < 15.0 cm indicates water is safe/normal (e.g. 14.0 cm).
+// >= 15.0 cm indicates water is running low (approaching empty).
+// >= 16.0 cm indicates depleted reservoir (empty).
+const float DISTANCE_WARNING = 14.5;
+const float DISTANCE_EMPTY = 15.5;
 
 // Water purity threshold in PPM (Parts Per Million):
 // Values >= 300.0 PPM indicate contamination requiring water replacement.
@@ -39,6 +43,9 @@ const float TDS_DIRTY = 300.0;
 
 // Calibration offset subtracted from computed TDS value
 float tdsOffset = 0.0;
+
+// Calibration offset subtracted from computed ultrasonic distance (cm)
+float distanceOffset = 0.0;
 
 // ============================================================================
 // HARDWARE LEDC PWM CONFIGURATION (BUZZER)
@@ -151,28 +158,73 @@ void nyalakanLed(char tipeLed) {
 }
 
 /**
- * @brief Measures distance to water surface using ultrasonic time-of-flight.
- * Speed of sound in air at 20 deg C = 343 m/s = 0.0343 cm/microsecond.
- * One-way distance = (Time * 0.0343) / 2.
- * @return Distance in cm, or 999.0 if echo timed out (e.g., sensor disconnected).
+ * @brief Measures a single raw distance sample from HC-SR04 in cm.
+ * @return Raw distance in cm, or -1.0 if timed out or invalid.
  */
-float bacaJarakUltrasonik() {
-  // Clear trigger pin for 2 microseconds to guarantee clean HIGH pulse
+static float ambilSatuSampelJarak() {
   digitalWrite(TRIG_PIN, LOW);
   delayMicroseconds(2);
-
-  // Send 10 microsecond trigger pulse
   digitalWrite(TRIG_PIN, HIGH);
   delayMicroseconds(10);
   digitalWrite(TRIG_PIN, LOW);
 
-  // Measure echo pulse width with explicit 30,000 microsecond timeout (~5.1m range)
-  // This bounded timeout prevents blocking the main loop if an echo is missed.
-  long duration = pulseIn(ECHO_PIN, HIGH, 30000);
-  if (duration == 0) {
-    return 999.0; // Timeout or sensor missing
+  // Maximum distance of pet water fountain is ~30 cm.
+  // 25,000 us timeout (~4.3m) prevents blocking while allowing fast sampling.
+  long duration = pulseIn(ECHO_PIN, HIGH, 25000);
+  if (duration <= 0) {
+    return -1.0;
   }
-  return (float)duration * 0.0343 / 2.0;
+  // Speed of sound at ~28 deg C is ~0.0348 cm/microsecond
+  return (float)duration * 0.0348 / 2.0;
+}
+
+/**
+ * @brief Measures distance using a 5-sample median filter with outlier rejection.
+ * Effectively filters out water surface ripple reflections, noise, and bounce glitches.
+ * @return Calibrated distance in cm.
+ */
+float bacaJarakUltrasonik() {
+  const int NUM_SAMPLES = 5;
+  float samples[NUM_SAMPLES];
+  int validCount = 0;
+
+  for (int i = 0; i < NUM_SAMPLES; i++) {
+    float d = ambilSatuSampelJarak();
+    if (d > 0.0 && d < 100.0) { // Valid fountain physical range
+      samples[validCount++] = d;
+    }
+    delay(6); // 6ms spacing between ultrasonic pings to prevent echo overlap
+  }
+
+  static float lastValidDistance = 10.0;
+
+  if (validCount == 0) {
+    // If no echo returned (e.g., surface too close into dead zone < 2cm)
+    return lastValidDistance;
+  }
+
+  // Sort valid samples (bubble sort for small N)
+  for (int i = 0; i < validCount - 1; i++) {
+    for (int j = i + 1; j < validCount; j++) {
+      if (samples[i] > samples[j]) {
+        float temp = samples[i];
+        samples[i] = samples[j];
+        samples[j] = temp;
+      }
+    }
+  }
+
+  // Pick median value to eliminate multi-bounce or reflection outliers
+  float medianDistance = samples[validCount / 2];
+
+  // Apply calibration offset
+  float calibratedDistance = medianDistance - distanceOffset;
+  if (calibratedDistance < 0.0) {
+    calibratedDistance = 0.0;
+  }
+
+  lastValidDistance = calibratedDistance;
+  return calibratedDistance;
 }
 
 /**
@@ -274,6 +326,7 @@ void loop() {
 
     // Evaluate health rules against physical thresholds
     bool airHabis = (distance >= DISTANCE_EMPTY);
+    bool airMauHabis = (distance >= DISTANCE_WARNING && distance < DISTANCE_EMPTY);
     bool airKotor = (tdsValue >= TDS_DIRTY);
 
     if (airHabis && airKotor) {
@@ -281,6 +334,14 @@ void loop() {
       nyalakanLed('r');
       setAlarm(ALARM_RAPID_3);
     } else if (airHabis) {
+      status = "Air Habis!";
+      nyalakanLed('r');
+      setAlarm(ALARM_RAPID_3);
+    } else if (airMauHabis && airKotor) {
+      status = "Habis & Kotor";
+      nyalakanLed('r');
+      setAlarm(ALARM_RAPID_3);
+    } else if (airMauHabis) {
       status = "Air Mau Habis!";
       nyalakanLed('y');
       setAlarm(ALARM_INTERMITTENT);
